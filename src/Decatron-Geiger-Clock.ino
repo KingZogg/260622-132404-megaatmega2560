@@ -1,43 +1,83 @@
 #include <Arduino.h>
 
 /*
-  Refactored Dekatron Diagnostic Array
-  Sequences only the 5 active Dekatron tubes and prints state tracking via Serial.
-  Step interval set to 500,000 us (500ms) for deliberate, slow-motion visual tracing.
+  Multi-Dekatron Array with Homing Routine
+  - Automatically homes and parks each tube at its index pin on startup.
+  - Switches to synchronized rotation once homing is complete.
+  - Timing managed entirely in milliseconds.
 */
 
 struct Dekatron {
   uint8_t pinG1;    // Guide 1 Pin
   uint8_t pinG2;    // Guide 2 Pin
   uint8_t pinIndex; // Index / Zero-Cathode Pin
-  int currentPos;   // Tracks current estimated pin position (0-29 for a 30-element tube)
 };
 
-// Define only your 5 active tubes: {Guide1, Guide2, Index, Initial Position}
+// Define your 5 active tubes: {Guide1, Guide2, Index}
 const int NUM_TUBES = 5;
 Dekatron tubes[NUM_TUBES] = {
-  {6,  7,  5,  0}, // Tube 1
-  {3,  4,  2,  0}, // Tube 2
-  {30, 32, 28, 0}, // Tube 3
-  {26, 24, 22, 0}, // Tube 4
-  {25, 23, 27, 0}  // Tube 5
+  {6,  7,  5},  // Tube 1
+  {3,  4,  2},  // Tube 2
+  {30, 32, 28}, // Tube 3
+  {26, 24, 22}, // Tube 4
+  {25, 23, 27}  // Tube 5
 };
 
-void setAllGuides(uint8_t g1State, uint8_t g2State);
-void printDebugStatus();
-
-// Timing variables (in microseconds)
+// Timing configurations (in milliseconds)
 unsigned long lastStepTime = 0;
-const unsigned long STEP_INTERVAL_US = 500000; // 500ms per phase (2000ms full step cycle)
+const unsigned long STEP_INTERVAL_MS = 50; // 50ms per phase (200ms per full step)
 int stepPhase = 0; 
 
-void setup() {
-  // Initialize Serial at a high baud rate
-  Serial.begin(115200);
-  while (!Serial) { ; } 
-  Serial.println("--- 5-Active Dekatron Array Initialized ---");
+// Helper function to step a specific tube through the 4-phase sequence
+void stepSingleTube(int tubeIndex, int phase) {
+  switch (phase) {
+    case 0: // Phase 1: G1 High, G2 Low
+      digitalWrite(tubes[tubeIndex].pinG1, HIGH);
+      digitalWrite(tubes[tubeIndex].pinG2, LOW);
+      break;
+    case 1: // Phase 2: G1 High, G2 High (Overlap)
+      digitalWrite(tubes[tubeIndex].pinG1, HIGH);
+      digitalWrite(tubes[tubeIndex].pinG2, HIGH);
+      break;
+    case 2: // Phase 3: G1 Low, G2 High
+      digitalWrite(tubes[tubeIndex].pinG1, LOW);
+      digitalWrite(tubes[tubeIndex].pinG2, HIGH);
+      break;
+    case 3: // Phase 4: G1 Low, G2 Low (Hand off to Main Cathode)
+      digitalWrite(tubes[tubeIndex].pinG1, LOW);
+      digitalWrite(tubes[tubeIndex].pinG2, LOW);
+      break;
+  }
+}
 
-  // Initialize pins for the active tubes
+// Drive pins for all tubes simultaneously during normal loop execution
+void setAllGuides(uint8_t g1State, uint8_t g2State) {
+  for (int i = 0; i < NUM_TUBES; i++) {
+    digitalWrite(tubes[i].pinG1, g1State);
+    digitalWrite(tubes[i].pinG2, g2State);
+  }
+}
+
+// Blocks execution until a specific tube finds its home index pin
+void homeTube(int tubeIndex) {
+  int homePhase = 0;
+  
+  // Keep stepping until the index pin reads HIGH (assuming active-high index signal)
+  // We check the index pin only when homePhase returns to 0 (resting on a main cathode)
+  while (digitalRead(tubes[tubeIndex].pinIndex) == LOW || homePhase != 0) {
+    stepSingleTube(tubeIndex, homePhase);
+    delay(STEP_INTERVAL_MS);
+    
+    homePhase = (homePhase + 1) % 4;
+  }
+  
+  // Ensure guides are fully idle and parked for this tube
+  digitalWrite(tubes[tubeIndex].pinG1, LOW);
+  digitalWrite(tubes[tubeIndex].pinG2, LOW);
+}
+
+void setup() {
+  // Initialize hardware pins
   for (int i = 0; i < NUM_TUBES; i++) {
     pinMode(tubes[i].pinG1, OUTPUT);
     pinMode(tubes[i].pinG2, OUTPUT);
@@ -46,69 +86,43 @@ void setup() {
     digitalWrite(tubes[i].pinG1, LOW);
     digitalWrite(tubes[i].pinG2, LOW);
   }
+
+  // Sequentially home and park every tube before entering the main loop
+  for (int i = 0; i < NUM_TUBES; i++) {
+    homeTube(i);
+  }
+  
+  // Small delay after homing all tubes to visually confirm they are parked at zero
+  delay(1000); 
 }
 
 void loop() {
-  unsigned long currentMicros = micros();
+  unsigned long currentMillis = millis();
 
-  if (currentMicros - lastStepTime >= STEP_INTERVAL_US) {
-    lastStepTime = currentMicros;
+  if (currentMillis - lastStepTime >= STEP_INTERVAL_MS) {
+    lastStepTime = currentMillis;
     
-    // 4-Phase Clock Sequence
+    // Synchronized 4-Phase Clock Sequence
     switch (stepPhase) {
-      case 0: // Phase 1: Pull G1 High
+      case 0:
         setAllGuides(HIGH, LOW);
         stepPhase = 1;
         break;
         
-      case 1: // Phase 2: Overlap (G1 High, G2 High)
+      case 1:
         setAllGuides(HIGH, HIGH);
         stepPhase = 2;
         break;
         
-      case 2: // Phase 3: Drop G1 Low, keep G2 High
+      case 2:
         setAllGuides(LOW, HIGH);
         stepPhase = 3;
         break;
         
-      case 3: // Phase 4: Reset both Low (Glow steps to next Main Cathode)
+      case 3:
         setAllGuides(LOW, LOW);
-        
-        // Advance the virtual tracking step position
-        for (int i = 0; i < NUM_TUBES; i++) {
-          tubes[i].currentPos = (tubes[i].currentPos + 1) % 30;
-        }
-        
-        // Print out the diagnostic block
-        printDebugStatus();
-        
         stepPhase = 0;
         break;
     }
-  }
-}
-
-// Drive pins for all active tubes simultaneously
-void setAllGuides(uint8_t g1State, uint8_t g2State) {
-  for (int i = 0; i < NUM_TUBES; i++) {
-    digitalWrite(tubes[i].pinG1, g1State);
-    digitalWrite(tubes[i].pinG2, g2State);
-  }
-}
-
-// Formatted multi-line block readout for clear terminal reading
-void printDebugStatus() {
-  Serial.println("\n=== [ CURRENT DEKATRON STATES ] ===");
-  for (int i = 0; i < NUM_TUBES; i++) {
-    Serial.print("Tube ");
-    Serial.print(i + 1);
-    Serial.print(" -> G1: Pin ");
-    Serial.print(tubes[i].pinG1);
-    Serial.print("\t| G2: Pin ");
-    Serial.print(tubes[i].pinG2);
-    Serial.print("\t| Index: Pin ");
-    Serial.print(tubes[i].pinIndex);
-    Serial.print("\t| Active State Pos: ");
-    Serial.println(tubes[i].currentPos);
   }
 }
