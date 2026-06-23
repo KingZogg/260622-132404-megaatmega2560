@@ -1,128 +1,149 @@
 #include <Arduino.h>
 
-/*
-  Multi-Dekatron Array with Homing Routine
-  - Automatically homes and parks each tube at its index pin on startup.
-  - Switches to synchronized rotation once homing is complete.
-  - Timing managed entirely in milliseconds.
-*/
+// --- HARDWARE CONFIGURATION ---
+// Set this to false if your high-voltage interface pulls the Mega pin LOW when homed
+#define INDEX_ACTIVE_HIGH true 
+
+enum TubeState { HOMING, PAUSED, RUNNING };
 
 struct Dekatron {
-  uint8_t pinG1;    // Guide 1 Pin
-  uint8_t pinG2;    // Guide 2 Pin
-  uint8_t pinIndex; // Index / Zero-Cathode Pin
+  const uint8_t pinG1;
+  const uint8_t pinG2;
+  const uint8_t pinIndex;
+
+  TubeState state;
+  int stepPhase;
+  unsigned long lastStepTimeMs;
+  unsigned long intervalMs;     // Adjust speeds per tube here (in milliseconds)
+
+  // High-speed hardware register cache
+  volatile uint8_t* portG1; 
+  uint8_t maskG1;
+  volatile uint8_t* portG2;
+  uint8_t maskG2;
+  volatile uint8_t* pinRegIndex; 
+  uint8_t maskIndex;
 };
 
-// Define your 5 active tubes: {Guide1, Guide2, Index}
 const int NUM_TUBES = 5;
 Dekatron tubes[NUM_TUBES] = {
-  {6,  7,  5},  // Tube 1
-  {3,  4,  2},  // Tube 2
-  {30, 32, 28}, // Tube 3
-  {26, 24, 22}, // Tube 4
-  {25, 23, 27}  // Tube 5
+  // {G1, G2, Index, State, Phase, LastTime, IntervalMs}
+  {6,  7,  5,  HOMING, 0, 0, 50},  // Tube 1
+  {3,  4,  2,  HOMING, 0, 0, 30},  // Tube 2 (Configured with an alternate speed)
+  {30, 32, 28, HOMING, 0, 0, 50},  // Tube 3
+  {26, 24, 22, HOMING, 0, 0, 50},  // Tube 4
+  {25, 23, 27, HOMING, 0, 0, 40}   // Tube 5
 };
 
-// Timing configurations (in milliseconds)
-unsigned long lastStepTime = 0;
-const unsigned long STEP_INTERVAL_MS = 50; // 50ms per phase (200ms per full step)
-int stepPhase = 0; 
+// Global control for the visual parking pause
+bool systemPaused = false;
+unsigned long pauseStartTime = 0;
+const unsigned long PAUSE_DURATION_MS = 2000; // Park at zero for 2 seconds
 
-// Helper function to step a specific tube through the 4-phase sequence
-void stepSingleTube(int tubeIndex, int phase) {
-  switch (phase) {
+// Blazing fast hardware execution step
+inline void executionStep(int i) {
+  switch (tubes[i].stepPhase) {
     case 0: // Phase 1: G1 High, G2 Low
-      digitalWrite(tubes[tubeIndex].pinG1, HIGH);
-      digitalWrite(tubes[tubeIndex].pinG2, LOW);
+      *(tubes[i].portG1) |= tubes[i].maskG1;
+      *(tubes[i].portG2) &= ~tubes[i].maskG2;
+      tubes[i].stepPhase = 1;
       break;
+      
     case 1: // Phase 2: G1 High, G2 High (Overlap)
-      digitalWrite(tubes[tubeIndex].pinG1, HIGH);
-      digitalWrite(tubes[tubeIndex].pinG2, HIGH);
+      *(tubes[i].portG1) |= tubes[i].maskG1;
+      *(tubes[i].portG2) |= tubes[i].maskG2;
+      tubes[i].stepPhase = 2;
       break;
+      
     case 2: // Phase 3: G1 Low, G2 High
-      digitalWrite(tubes[tubeIndex].pinG1, LOW);
-      digitalWrite(tubes[tubeIndex].pinG2, HIGH);
+      *(tubes[i].portG1) &= ~tubes[i].maskG1;
+      *(tubes[i].portG2) |= tubes[i].maskG2;
+      tubes[i].stepPhase = 3;
       break;
-    case 3: // Phase 4: G1 Low, G2 Low (Hand off to Main Cathode)
-      digitalWrite(tubes[tubeIndex].pinG1, LOW);
-      digitalWrite(tubes[tubeIndex].pinG2, LOW);
+      
+    case 3: // Phase 4: Both Guides Low (Glow rests on Main Cathode)
+      *(tubes[i].portG1) &= ~tubes[i].maskG1;
+      *(tubes[i].portG2) &= ~tubes[i].maskG2;
+      tubes[i].stepPhase = 0;
       break;
   }
-}
-
-// Drive pins for all tubes simultaneously during normal loop execution
-void setAllGuides(uint8_t g1State, uint8_t g2State) {
-  for (int i = 0; i < NUM_TUBES; i++) {
-    digitalWrite(tubes[i].pinG1, g1State);
-    digitalWrite(tubes[i].pinG2, g2State);
-  }
-}
-
-// Blocks execution until a specific tube finds its home index pin
-void homeTube(int tubeIndex) {
-  int homePhase = 0;
-  
-  // Keep stepping until the index pin reads HIGH (assuming active-high index signal)
-  // We check the index pin only when homePhase returns to 0 (resting on a main cathode)
-  while (digitalRead(tubes[tubeIndex].pinIndex) == LOW || homePhase != 0) {
-    stepSingleTube(tubeIndex, homePhase);
-    delay(STEP_INTERVAL_MS);
-    
-    homePhase = (homePhase + 1) % 4;
-  }
-  
-  // Ensure guides are fully idle and parked for this tube
-  digitalWrite(tubes[tubeIndex].pinG1, LOW);
-  digitalWrite(tubes[tubeIndex].pinG2, LOW);
 }
 
 void setup() {
-  // Initialize hardware pins
   for (int i = 0; i < NUM_TUBES; i++) {
     pinMode(tubes[i].pinG1, OUTPUT);
     pinMode(tubes[i].pinG2, OUTPUT);
     pinMode(tubes[i].pinIndex, INPUT);
     
+    // Explicitly start with both guides low (resting on main cathode)
     digitalWrite(tubes[i].pinG1, LOW);
     digitalWrite(tubes[i].pinG2, LOW);
-  }
 
-  // Sequentially home and park every tube before entering the main loop
-  for (int i = 0; i < NUM_TUBES; i++) {
-    homeTube(i);
+    // Map friendly pins to direct fast registers
+    tubes[i].portG1   = portOutputRegister(digitalPinToPort(tubes[i].pinG1));
+    tubes[i].maskG1   = digitalPinToBitMask(tubes[i].pinG1);
+    
+    tubes[i].portG2   = portOutputRegister(digitalPinToPort(tubes[i].pinG2));
+    tubes[i].maskG2   = digitalPinToBitMask(tubes[i].pinG2);
+    
+    tubes[i].pinRegIndex = portInputRegister(digitalPinToPort(tubes[i].pinIndex));
+    tubes[i].maskIndex   = digitalPinToBitMask(tubes[i].pinIndex);
   }
-  
-  // Small delay after homing all tubes to visually confirm they are parked at zero
-  delay(1000); 
 }
 
 void loop() {
   unsigned long currentMillis = millis();
 
-  if (currentMillis - lastStepTime >= STEP_INTERVAL_MS) {
-    lastStepTime = currentMillis;
-    
-    // Synchronized 4-Phase Clock Sequence
-    switch (stepPhase) {
-      case 0:
-        setAllGuides(HIGH, LOW);
-        stepPhase = 1;
-        break;
-        
-      case 1:
-        setAllGuides(HIGH, HIGH);
-        stepPhase = 2;
-        break;
-        
-      case 2:
-        setAllGuides(LOW, HIGH);
-        stepPhase = 3;
-        break;
-        
-      case 3:
-        setAllGuides(LOW, LOW);
-        stepPhase = 0;
-        break;
+  // Handle the master pause window once all tubes are parked at zero
+  if (systemPaused) {
+    if (currentMillis - pauseStartTime >= PAUSE_DURATION_MS) {
+      systemPaused = false;
+      for (int i = 0; i < NUM_TUBES; i++) {
+        tubes[i].state = RUNNING;
+        tubes[i].lastStepTimeMs = currentMillis; // Sync start times
+      }
     }
+    return; // Keep loops frozen and guides low during the pause duration
+  }
+
+  bool allTubesHomed = true;
+
+  for (int i = 0; i < NUM_TUBES; i++) {
+    if (tubes[i].state == HOMING) {
+      allTubesHomed = false; // System cannot enter master pause yet
+      
+      if (currentMillis - tubes[i].lastStepTimeMs >= tubes[i].intervalMs) {
+        tubes[i].lastStepTimeMs = currentMillis;
+
+        // If phase is 0, it means the tube has been safely resting on a main 
+        // cathode for a full interval. The gas discharge is perfectly stable now.
+        if (tubes[i].stepPhase == 0) {
+          bool indexDetected = ((*(tubes[i].pinRegIndex) & tubes[i].maskIndex) != 0);
+          
+          #if !INDEX_ACTIVE_HIGH
+            indexDetected = !indexDetected; // Invert check if hardware is Active-LOW
+          #endif
+
+          if (indexDetected) {
+            tubes[i].state = PAUSED; // Stop stepping and park
+            continue; 
+          }
+        }
+        executionStep(i);
+      }
+    } 
+    else if (tubes[i].state == RUNNING) {
+      if (currentMillis - tubes[i].lastStepTimeMs >= tubes[i].intervalMs) {
+        tubes[i].lastStepTimeMs = currentMillis;
+        executionStep(i);
+      }
+    }
+    // If state is PAUSED, the loop safely bypasses execution, leaving pins LOW
+  }
+
+  // Trigger global system pause the exact loop iteration everyone reports home
+  if (allTubesHomed && !systemPaused && tubes[0].state == PAUSED) {
+    systemPaused = true;
+    pauseStartTime = currentMillis;
   }
 }
